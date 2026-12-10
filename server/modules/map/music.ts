@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { HA_SONOS_SPEAKERS, boundedHABytes, type HomeAssistantClient, type HAState } from '../../ha.ts';
 import { badRequest, HttpError, tooMany } from '../../lib/http.ts';
+import { providerDomain } from '../../lib/music-identity.ts';
 
 type Item = { selection: string; title: string; artist: string; type: 'track' | 'playlist' };
 type Selection = { uri: string; actor: string; expires: number; item: Item; binding: string };
@@ -45,6 +46,7 @@ function topology(client: HomeAssistantClient | undefined, ids: string[]): strin
 export function musicStatus(client: HomeAssistantClient | undefined, devices: Device[]) {
   const c = config(); const speakers = eligible(devices);
   const message = !c.entry || !c.provider ? 'Music library is not connected yet.'
+    : !sonosService(c) ? 'Map speakers can play Spotify or TIDAL music only.'
     : !c.resolverUrl || !c.resolverToken ? 'Music library item resolution is not connected yet.'
     : !c.verified ? 'Independent speaker playback is awaiting its house test.'
     : !client?.getSync().fresh ? 'The house connection is not current.'
@@ -52,19 +54,43 @@ export function musicStatus(client: HomeAssistantClient | undefined, devices: De
   return { available: message === null, message, speakers, topology: topology(client, speakers) };
 }
 
-async function spotifyUri(raw: Record<string, any>, c: Config, signal: AbortSignal): Promise<string | null> {
+/**
+ * How a Sonos speaker plays a provider's items natively. Map music sends these
+ * through HA's Sonos `play_media`, which takes Spotify URIs and TIDAL share links.
+ */
+type SonosService = { itemId: RegExp; uri: (type: Item['type'], id: string) => string; selectedTrack: (uri: string) => string | null; playingTrack: (decoded: string) => string | null };
+const SONOS_SERVICES: Record<string, SonosService> = {
+  spotify: {
+    itemId: /^[A-Za-z0-9]{22}$/,
+    uri: (type, id) => `spotify:${type}:${id}`,
+    selectedTrack: uri => /^spotify:track:([A-Za-z0-9]{22})$/.exec(uri)?.[1] ?? null,
+    playingTrack: decoded => /(?:^|:)spotify:track:([A-Za-z0-9]{22})(?:$|[?&.])/.exec(decoded)?.[1] ?? null,
+  },
+  tidal: {
+    // Track ids are numeric; playlist ids are UUIDs.
+    itemId: /^[A-Za-z0-9-]{1,64}$/,
+    uri: (type, id) => `https://tidal.com/browse/${type}/${id}`,
+    selectedTrack: uri => /^https:\/\/tidal\.com\/browse\/track\/([0-9]{1,20})$/.exec(uri)?.[1] ?? null,
+    // Sonos reports a TIDAL track as e.g. x-sonos-http:track/123456.flac?sid=174&...
+    playingTrack: decoded => /(?:^|[:/])track\/([0-9]{1,20})\.[a-z0-9]{2,5}(?:$|\?)/.exec(decoded)?.[1] ?? null,
+  },
+};
+const sonosService = (c: Config): SonosService | null => Object.hasOwn(SONOS_SERVICES, providerDomain(c.provider)) ? SONOS_SERVICES[providerDomain(c.provider)]! : null;
+
+async function speakerUri(raw: Record<string, any>, c: Config, signal: AbortSignal): Promise<string | null> {
   signal.throwIfAborted();
+  const service = sonosService(c);
   const type = raw.media_type;
-  if (type !== 'track' && type !== 'playlist') return null;
+  if (!service || type !== 'track' && type !== 'playlist') return null;
   const uri = raw.uri;
   if (typeof uri !== 'string' || uri.length > 250) return null;
-  const match = /^([a-zA-Z0-9_-]+):\/\/(track|playlist)\/([A-Za-z0-9]+)$/.exec(uri);
-  if (!match || match[2] !== type || !['library', 'spotify', c.provider].includes(match[1])) return null;
-  if (match[1] === c.provider && match[1] !== 'library' && /^[A-Za-z0-9]{22}$/.test(match[3])) return `spotify:${type}:${match[3]}`;
+  const match = /^([a-zA-Z0-9_-]+):\/\/(track|playlist)\/([A-Za-z0-9-]+)$/.exec(uri);
+  if (!match || match[2] !== type || !['library', providerDomain(c.provider), c.provider].includes(match[1]!)) return null;
+  if (match[1] === c.provider && match[1] !== 'library' && service.itemId.test(match[3]!)) return service.uri(type, match[3]!);
   const cacheKey = `${bind(c)}:${uri}`;
   const cached = resolved.get(cacheKey);
   if (cached && cached.expires > Date.now()) return cached.uri;
-  if (!c.resolverUrl || !c.resolverToken) throw unavailable('The music library still needs its Spotify item resolver.');
+  if (!c.resolverUrl || !c.resolverToken) throw unavailable('The music library still needs its item resolver.');
   let authority: URL;
   try { authority = new URL(c.resolverUrl); } catch { throw unavailable('The music item resolver is not configured.'); }
   if (!['http:', 'https:'].includes(authority.protocol) || authority.username || authority.password || authority.search || authority.hash) throw unavailable('The music item resolver is not configured.');
@@ -77,9 +103,9 @@ async function spotifyUri(raw: Record<string, any>, c: Config, signal: AbortSign
   // envelopes are different. Verified against webserver/controller.py.
   const detail = record(JSON.parse(new TextDecoder().decode(await boundedHABytes(response, 256 * 1024))));
   if (detail.media_type !== type || detail.uri !== uri || !Array.isArray(detail.provider_mappings)) throw unavailable('The music item resolver returned an unrecognized item.');
-  const mappings = detail.provider_mappings.filter((m: any) => m?.provider_domain === 'spotify' && m?.provider_instance === c.provider && m.available !== false && /^[A-Za-z0-9]{22}$/.test(m.item_id));
-  const ids = [...new Set(mappings.map((m: any) => m.item_id))];
-  const answer = ids.length === 1 ? `spotify:${type}:${ids[0]}` : null;
+  const mappings = detail.provider_mappings.filter((m: any) => m?.provider_domain === providerDomain(c.provider) && m?.provider_instance === c.provider && m.available !== false && typeof m.item_id === 'string' && service.itemId.test(m.item_id));
+  const ids = [...new Set(mappings.map((m: any) => m.item_id as string))];
+  const answer = ids.length === 1 ? service.uri(type, ids[0]!) : null;
   if (resolved.size >= 500) resolved.delete(resolved.keys().next().value!);
   resolved.set(cacheKey, { expires: Date.now() + 300_000, uri: answer });
   return answer;
@@ -135,7 +161,7 @@ export async function musicBrowse(client: HomeAssistantClient, actor: string, ur
     for (let i = 0; i < rawPage.length; i += 4) {
       signal.throwIfAborted();
       const batch = await Promise.all(rawPage.slice(i, i + 4).map(async item => {
-        const uri = await spotifyUri(item, c, signal);
+        const uri = await speakerUri(item, c, signal);
         if (!uri || !item.name || (!search && item.media_type !== 'playlist')) return null;
         return { uri, type: item.media_type as Item['type'], title: item.name as string,
           artist: item.artists.map((a: { name: string }) => a.name).join(', ') };
@@ -172,10 +198,10 @@ async function queues(client: HomeAssistantClient, ids: string[], signal: AbortS
   const entries = await Promise.all(ids.map(async id => [id, queueItems(await client.sonosQueue(id, signal), id)] as const));
   return new Map(entries);
 }
-function spotifyTrack(value: unknown): string | null {
-  if (typeof value !== 'string' || value.length > 2048) return null;
+function playingTrack(value: unknown, service: SonosService | null): string | null {
+  if (!service || typeof value !== 'string' || value.length > 2048) return null;
   let decoded: string; try { decoded = decodeURIComponent(value); } catch { return null; }
-  return /(?:^|:)spotify:track:([A-Za-z0-9]{22})(?:$|[?&.])/.exec(decoded)?.[1] ?? null;
+  return service.playingTrack(decoded);
 }
 
 export async function musicCommand(client: HomeAssistantClient, actor: string, devices: Device[], raw: unknown, play: boolean, limiterActor = actor, cancel?: AbortSignal, authorize?: (targets: string[]) => void): Promise<MusicResult | import('../../ha.ts').HACommandRefusal> {
@@ -261,10 +287,11 @@ export async function musicCommand(client: HomeAssistantClient, actor: string, d
     const afterQueue = queueItems(await client.sonosQueue(targetId, signal), targetId);
     const current = client.getState(targetId);
     const sameQueue = JSON.stringify(afterQueue) === JSON.stringify(beforeQueues.get(targetId));
-    const expected = selection?.uri.startsWith('spotify:track:') ? selection.uri.slice('spotify:track:'.length) : null;
+    const service = sonosService(c);
+    const expected = selection && service ? service.selectedTrack(selection.uri) : null;
     const position = current?.attributes.queue_position;
-    const queueTrack = typeof position === 'number' && position > 0 ? spotifyTrack(record(afterQueue[position - 1]).media_content_id) : null;
-    const confirmed = selection ? !!expected && current?.state === 'playing' && spotifyTrack(content(current)) === expected && queueTrack === expected
+    const queueTrack = typeof position === 'number' && position > 0 ? playingTrack(record(afterQueue[position - 1]).media_content_id, service) : null;
+    const confirmed = selection ? !!expected && current?.state === 'playing' && playingTrack(content(current), service) === expected && queueTrack === expected
       : current?.state === (body.action === 'pause' ? 'paused' : 'playing') && sameQueue && content(current) === content(before.get(targetId));
     const excludedTv = all ? ids.filter(id => !targets.includes(id) && sonosTvAudio(before.get(id))) : [];
     const partial = all && unavailableIds.length > 0;

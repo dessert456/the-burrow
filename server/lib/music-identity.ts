@@ -55,11 +55,17 @@ export function providerItemId(type: MusicIdType, itemId: unknown, provider = mu
   return ITEM_ID.test(itemId) ? `${provider}://${type}/${itemId}` : null;
 }
 
-/** A well-formed media URI for a speaker: a Spotify URI or any Music Assistant item URI. */
+/** The TIDAL share link a Sonos speaker plays natively (HA's Sonos share-link support). */
+export const TIDAL_SHARE_URI = /^https:\/\/tidal\.com\/browse\/(track|album|playlist)\/([A-Za-z0-9-]{1,64})$/;
+
+/** A well-formed media URI for a speaker: a Spotify URI, a TIDAL share link, or any Music Assistant item URI. */
 export function isMediaUri(value: unknown): value is string {
-  return typeof value === 'string' && (SPOTIFY_ID.test(value) || PROVIDER_URI.test(value));
+  return typeof value === 'string' && (SPOTIFY_ID.test(value) || TIDAL_SHARE_URI.test(value) || PROVIDER_URI.test(value));
 }
 
+const SPOTIFY_ART = /^https:\/\/(?:(?:i|mosaic)\.scdn\.co|(?:pickasso|image-cdn-ak)\.spotifycdn\.com)\/[A-Za-z0-9/_-]+$/;
+// TIDAL cover art, as MA reports it: resources.tidal.com/images/<uuid as path>/<W>x<H>.jpg
+const TIDAL_ART = /^https:\/\/resources\.tidal\.com\/images\/[A-Za-z0-9/_-]{1,200}\/\d{2,4}x\d{2,4}\.(?:jpg|png)$/;
 export function musicArtwork(url: unknown): string | null {
-  return typeof url === 'string' && /^https:\/\/(?:(?:i|mosaic)\.scdn\.co|(?:pickasso|image-cdn-ak)\.spotifycdn\.com)\/[A-Za-z0-9/_-]+$/.test(url) ? url : null;
+  return typeof url === 'string' && (SPOTIFY_ART.test(url) || TIDAL_ART.test(url)) ? url : null;
 }

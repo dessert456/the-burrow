@@ -10,7 +10,7 @@ test('music card opens with an explicit room destination and disabled commands u
   expect(html).toContain('role="dialog"'); expect(html).toContain('aria-modal="true"');
   expect(html).toContain('These controls change the real house speakers.');
   expect(html).toContain('<option value="room" selected="">This room');
-  expect(html).toContain('All mapped speakers'); expect(html).toContain('Search Spotify songs and playlists');
+  expect(html).toContain('All mapped speakers'); expect(html).toContain('Search songs and playlists');
   expect(html).toContain('<button type="button" disabled="">Resume this room</button>');
   expect(html).toContain('<button type="button" disabled="">Pause this room</button>');
 });

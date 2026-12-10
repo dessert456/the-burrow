@@ -171,10 +171,10 @@ export function MapMusicModal({ device, onClose }: { device: MapDevice; onClose:
         <button type="button" disabled={!mayControl || pending} onClick={() => void command('play')}>Resume this room</button>
         <button type="button" disabled={!mayControl || pending} onClick={() => void command('pause')}>Pause this room</button>
       </div>
-      <label>Search Spotify songs and playlists<input value={query} maxLength={120} onChange={e => { setQuery(e.currentTarget.value); setOffset(0); }} placeholder="Leave blank for saved playlists" /></label>
+      <label>Search songs and playlists<input value={query} maxLength={120} onChange={e => { setQuery(e.currentTarget.value); setOffset(0); }} placeholder="Leave blank for saved playlists" /></label>
       {loading ? <p role="status">Looking for music…</p> : null}
       {catalogueProblem ? <p role="alert">{catalogueProblem}</p> : null}
-      {!loading && !catalogueProblem && !items.length ? <p>No Spotify items found.</p> : null}
+      {!loading && !catalogueProblem && !items.length ? <p>No music found.</p> : null}
       <ul className="map-music-results" aria-busy={loading}>{items.map(item => <li key={item.selection}><button type="button" aria-pressed={selected?.item.selection === item.selection} onClick={() => { rememberViewport(); setSelected(controls ? { item, topology: controls.music.topology } : null); }} disabled={pending || loading || !controls}>
         <strong>{item.title}</strong><span>{item.artist ? `${item.artist} · ` : ''}{item.type}</span>
       </button></li>)}</ul>
