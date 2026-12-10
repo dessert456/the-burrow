@@ -2,7 +2,7 @@ const messages = {
   rooms: 'The rooms could not be checked. Check the house connection.',
   browse: 'Favorites and saved playlists could not be loaded. Try again in a moment.',
   queue: 'Up next could not be checked. Check the house connection.',
-  search: 'Spotify search could not finish. Try again after a moment.',
+  search: 'Music search could not finish. Try again after a moment.',
   collection: 'The songs in this collection could not be loaded. Try again in a moment.',
   command: 'Music could not finish that speaker command. Check the rooms before trying again.',
   heart: 'Your favorite could not be saved. Try again in a moment.',

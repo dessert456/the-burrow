@@ -88,7 +88,7 @@ export function musicItem(value: unknown): MusicItem {
   if (!item || !musicIdType(item.id)
     || item.type !== musicIdType(item.id) || typeof item.title !== 'string' || !item.title.trim() || item.title.length > 200
     || typeof item.subtitle !== 'string' || item.subtitle.length > 200 || hasLineBreak(item.title) || hasLineBreak(item.subtitle)
-    || !(item.art === null || musicArtwork(item.art))) throw badRequest('Choose a Spotify song, album, artist or playlist.');
+    || !(item.art === null || musicArtwork(item.art))) throw badRequest('Choose a song, album, artist or playlist.');
   return { id: item.id, type: item.type, title: item.title, subtitle: item.subtitle, art: item.art };
 }
 export function roomId(value: unknown): string {

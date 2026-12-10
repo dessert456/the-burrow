@@ -1,5 +1,5 @@
 import { HttpError } from './lib/http.ts';
-import { musicIdType } from './lib/music-identity.ts';
+import { isMediaUri, musicIdType } from './lib/music-identity.ts';
 import { isTimerIntent, type TimerIntent } from './modules/map/timer-start.ts';
 
 export const HA_ENTITY_COOLDOWN_MS = 1_500;
@@ -548,7 +548,7 @@ export class HomeAssistantClient {
   async sonosService(entityId: string, service: 'join' | 'unjoin' | 'play_media' | 'media_play' | 'media_pause', data: Record<string, unknown> = {}, signal?: AbortSignal): Promise<void> {
     if (!MUSIC_SONOS_SPEAKERS.includes(entityId) || !['join', 'unjoin', 'play_media', 'media_play', 'media_pause'].includes(service)) throw new Error('Invalid Sonos command');
     if (service === 'join' && (Object.keys(data).join() !== 'group_members' || !Array.isArray(data.group_members) || data.group_members.some(id => typeof id !== 'string' || !MUSIC_SONOS_SPEAKERS.includes(id)))) throw new Error('Invalid Sonos group');
-    if (service === 'play_media' && (typeof data.media_content_id !== 'string' || !/^spotify:(track|playlist):[A-Za-z0-9]{22}$/.test(data.media_content_id))) throw new Error('Invalid Spotify item');
+    if (service === 'play_media' && !isMediaUri(data.media_content_id)) throw new Error('Invalid media item');
     const response = await this.request(`/api/services/media_player/${service}`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },

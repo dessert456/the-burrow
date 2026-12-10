@@ -2,7 +2,7 @@ import { sharedMusicHomeAssistant as sharedHomeAssistant } from '../../demo/inde
 import { badRequest, HttpError, tooMany } from '../../lib/http.ts';
 import { normalizeLine } from '../../lib/text.ts';
 import { DEFAULT_MA_ENTRY, DEFAULT_MA_PROVIDER, musicItem, type MusicItem } from './store.ts';
-import { musicArtwork, musicIdType, normalizeMusicId } from '../../lib/music-identity.ts';
+import { musicArtwork, musicIdType, normalizeMusicId, providerDomain, providerItemId, type MusicIdType } from '../../lib/music-identity.ts';
 
 type RawItem = { uri?: string; media_type?: string; name?: string; image?: string | null; artists?: { name?: string; uri?: string }[]; album?: { name?: string; uri?: string }; provider_mappings?: { provider_domain?: string; provider_instance?: string; item_id?: string }[] };
 // The captured get_library response has no generated/provider flag. Match only
@@ -13,9 +13,9 @@ const config = () => ({ entry: process.env.BURROW_MUSIC_ASSISTANT_ENTRY ?? DEFAU
 function normalize(raw: RawItem): MusicItem | null {
   const type = raw?.media_type; if (!['track', 'artist', 'album', 'playlist'].includes(type ?? '')) return null;
   const provider = config().provider;
-  const mapping = raw.provider_mappings?.find(m => m.provider_domain === 'spotify' && m.provider_instance === provider && /^[A-Za-z0-9]{22}$/.test(m.item_id ?? ''));
-  const id = normalizeMusicId(raw.uri, provider) ?? (mapping ? `spotify:${type}:${mapping.item_id}` : null);
-  if (!id || musicIdType(id) !== type || !raw.name) return null;
+  const mapped = raw.provider_mappings?.map(m => m.provider_domain === providerDomain(provider) && m.provider_instance === provider ? providerItemId(type as MusicIdType, m.item_id, provider) : null).find(Boolean) ?? null;
+  const id = normalizeMusicId(raw.uri, provider) ?? mapped;
+  if (!id || musicIdType(id, provider) !== type || !raw.name) return null;
   const art = musicArtwork(raw.image);
   return musicItem({ id, type, title: normalizeLine(raw.name).slice(0, 200), subtitle: normalizeLine(raw.artists?.map(a => a.name ?? '').join(', ') ?? '').slice(0, 200), art });
 }
@@ -42,12 +42,13 @@ export async function savedPlaylists(signal?: AbortSignal) {
     const response = await client.musicCatalogue('get_library', { config_entry_id: config().entry, media_type: 'playlist', limit: 100, offset: 0, order_by: 'name' }, signal) as { service_response?: { items?: RawItem[] } };
     if (!Array.isArray(response.service_response?.items)) throw new Error('Malformed playlists');
     return { playlists: response.service_response.items.filter(raw => !generatedPlaylists.has(raw.name ?? '')).map(normalize).filter((i): i is MusicItem => !!i && i.type === 'playlist'), message: null };
-  } catch { return { playlists: [] as MusicItem[], message: 'The saved Spotify playlists could not be loaded.' }; }
+  } catch { return { playlists: [] as MusicItem[], message: 'The saved playlists could not be loaded.' }; }
 }
 export async function collectionTracks(user: string, id: string, title: string, signal?: AbortSignal) {
-  if (!/^spotify:(album|artist):[A-Za-z0-9]{22}$/.test(id)) throw badRequest('Choose an album or artist.');
-  const found = await searchCatalogue(user, title, signal);
   const provider = config().provider;
-  const tracks = found.raw.filter(raw => id.startsWith('spotify:album:') ? normalizeMusicId(raw.album?.uri, provider) === id : raw.artists?.some(a => normalizeMusicId(a.uri, provider) === id)).map(normalize).filter((i): i is MusicItem => !!i);
-  return { tracks, message: tracks.length ? 'Songs found in Spotify search. Play or shuffle above starts the full collection.' : 'Play or shuffle above starts this collection.' };
+  const type = musicIdType(id, provider);
+  if (type !== 'album' && type !== 'artist') throw badRequest('Choose an album or artist.');
+  const found = await searchCatalogue(user, title, signal);
+  const tracks = found.raw.filter(raw => type === 'album' ? normalizeMusicId(raw.album?.uri, provider) === id : raw.artists?.some(a => normalizeMusicId(a.uri, provider) === id)).map(normalize).filter((i): i is MusicItem => !!i);
+  return { tracks, message: tracks.length ? 'Songs found in music search. Play or shuffle above starts the full collection.' : 'Play or shuffle above starts this collection.' };
 }
