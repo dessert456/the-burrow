@@ -120,6 +120,21 @@ function groupRooms(client: HomeAssistantClient, players: Map<string, string>, s
   if (user !== null) return all;
   return all.filter(id => selected.includes(id) || !Object.hasOwn(ROOM_NAMES, id) || roomState(client, id, players.get(id) ?? null).playable);
 }
+/** Waits before each confirmation read. Sonos answers within ~2 s; a Music Assistant player
+ * starting a Tidal playlist can take several seconds, so it gets ~10 s with backoff. */
+export const SONOS_CONFIRM_DELAYS_MS = [0, 400, 400, 400, 400, 400];
+export const MA_CONFIRM_DELAYS_MS = [0, 400, 400, 600, 800, 1000, 1500, 2000, 2500];
+/** Two sources' titles for one song: case, spacing, and trailing version suffixes such as
+ * "(Remastered 2011)", "[Live]" or " - Radio Edit" aside. */
+export function sameTitle(a: unknown, b: unknown): boolean {
+  const norm = (value: unknown) => {
+    if (typeof value !== 'string') return null;
+    let s = value.normalize('NFKC').toLowerCase().replace(/\s+/g, ' ').trim();
+    for (let previous = ''; previous !== s;) { previous = s; s = s.replace(/\s*(?:[([][^()[\]]*[)\]]|\s-\s[^-]*)$/, '').trim(); }
+    return s || value.trim().toLowerCase();
+  };
+  const x = norm(a); return x !== null && x === norm(b);
+}
 const unknown = (affected: string[]) => ({ outcome: 'unknown' as const, affected, message: 'The command was sent; the speaker result is unknown. Check the rooms before trying again.' });
 /**
  * `user` is the family member playing, or `null` for the kitchen wall (run ISA
@@ -171,8 +186,10 @@ export async function playMusic(ctx: Ctx, user: string | null, raw: unknown) {
     }
     await client.musicService(room, 'music_assistant', 'play_media', { media_id: item.id, media_type: item.type, enqueue }, signal);
     if (b.shuffle === true && (enqueue === 'replace' || enqueue === 'play')) await client.musicService(room, 'media_player', 'shuffle_set', { shuffle: true }, signal);
-    for (let attempt = 0; attempt < 6; attempt++) {
-      if (attempt) await new Promise(resolve => setTimeout(resolve, 400));
+    // A room paired with itself is a Music Assistant player, not a Sonos speaker.
+    const maRooms = new Set(affected.filter(id => players.get(id) === id));
+    for (const delay of maRooms.size ? MA_CONFIRM_DELAYS_MS : SONOS_CONFIRM_DELAYS_MS) {
+      if (delay) await new Promise(resolve => setTimeout(resolve, delay));
       if (!await client.observeEntities(affected, signal)) continue;
       const after = new Map(await Promise.all(affected.map(async id => [id, await readQueue(client, id, signal)] as const)));
       const confirmed = affected.every(id => {
@@ -184,8 +201,11 @@ export async function playMusic(ctx: Ctx, user: string | null, raw: unknown) {
             && (enqueue !== 'next' || item.type !== 'track' || requestedNext);
         }
         const name = q.current_item?.media_item?.name ?? q.current_item?.name;
-        return r.state === 'Playing' && !!q.current_item?.queue_item_id && q.current_item.queue_item_id !== old.current_item?.queue_item_id
-          && r.title === name && (item.type !== 'track' || name === item.title) && (b.shuffle !== true || r.shuffle);
+        const started = r.state === 'Playing' && !!q.current_item?.queue_item_id && q.current_item.queue_item_id !== old.current_item?.queue_item_id && (b.shuffle !== true || r.shuffle);
+        // An MA player's own title and its queue's can differ in case or version suffix; the new
+        // queue item while Playing is the proof, and a song must still be the one asked for.
+        if (maRooms.has(id)) return started && (item.type !== 'track' || q.current_item?.media_item?.uri === item.id || sameTitle(name, item.title));
+        return started && r.title === name && (item.type !== 'track' || name === item.title);
       });
       if (confirmed) {
         ctx.db.transaction(() => {

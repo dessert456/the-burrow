@@ -79,3 +79,16 @@ test('the Map plays, pauses and confirms on a Music Assistant room through Music
   expect(paused).toMatchObject({ ok: true, outcome: 'confirmed' });
   expect(h.states.get(VOICE).state).toBe('paused');
 });
+
+test('Music Assistant confirmation: titles match across case, spacing and version suffixes; waits back off to about 10 s', async () => {
+  const { sameTitle, MA_CONFIRM_DELAYS_MS, SONOS_CONFIRM_DELAYS_MS } = await import('../server/modules/music/commands.ts');
+  for (const [a, b] of [['Kitchen Song', 'kitchen song'], ['Kitchen  Song ', 'Kitchen Song'], ['Kitchen Song (Remastered 2011)', 'Kitchen Song'], ['Kitchen Song [Live]', 'Kitchen Song - Radio Edit'], ['Ｋｉｔｃｈｅｎ Song', 'Kitchen Song']])
+    expect(sameTitle(a, b)).toBe(true);
+  for (const [a, b] of [['Kitchen Song', 'Garden Song'], ['Kitchen Song', null], [undefined, 'Kitchen Song'], ['Kitchen Song Part 2', 'Kitchen Song']])
+    expect(sameTitle(a, b)).toBe(false);
+  // Only a bracketed or " - " suffix is a version: a title that is all brackets still compares whole.
+  expect(sameTitle('(Untitled)', '(untitled)')).toBe(true);
+  expect(SONOS_CONFIRM_DELAYS_MS).toEqual([0, 400, 400, 400, 400, 400]);
+  const total = MA_CONFIRM_DELAYS_MS.reduce((sum, ms) => sum + ms, 0);
+  expect(total).toBeGreaterThanOrEqual(9000); expect(total).toBeLessThanOrEqual(10_000);
+});
