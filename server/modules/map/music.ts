@@ -1,10 +1,11 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { HA_SONOS_SPEAKERS, boundedHABytes, type HomeAssistantClient, type HAState } from '../../ha.ts';
 import { badRequest, HttpError, tooMany } from '../../lib/http.ts';
-import { providerDomain } from '../../lib/music-identity.ts';
+import { musicIdType, normalizeMusicId, providerDomain } from '../../lib/music-identity.ts';
 
 type Item = { selection: string; title: string; artist: string; type: 'track' | 'playlist' };
-type Selection = { uri: string; actor: string; expires: number; item: Item; binding: string };
+/** `uri` plays on a Sonos speaker, `ma` (a Music Assistant item id) on a Music Assistant room. */
+type Selection = { uri: string | null; ma: string | null; actor: string; expires: number; item: Item; binding: string };
 type Config = { entry: string; provider: string; verified: boolean; resolverUrl?: string; resolverToken?: string; fetch?: typeof fetch };
 type Device = { entity_id: string; state: string };
 export type MusicResult = { ok: true; outcome: 'confirmed' | 'unknown' | 'partial'; message?: string; affected: string[] };
@@ -155,15 +156,20 @@ export async function musicBrowse(client: HomeAssistantClient, actor: string, ur
       } else next = raw.length === 20 ? offset + 20 : null;
     }
     const rawPage = search ? raw.slice(offset, offset + 20) : raw;
-    const page: Array<{ uri: string; title: string; artist: string; type: Item['type'] }> = [];
+    const page: Array<{ uri: string | null; ma: string | null; title: string; artist: string; type: Item['type'] }> = [];
+    // Music Assistant rooms play the library's own item ids; Sonos speakers need a resolved URI.
+    // Items only a Music Assistant room can play are offered only in a house that has one.
+    const maRooms = HA_SONOS_SPEAKERS.some(id => client.isMusicAssistantRoom(id));
     // Resolve only this page, four at once, under one seven-second budget shared
     // with the HA query and request cancellation. Obsolete queries release slots.
     for (let i = 0; i < rawPage.length; i += 4) {
       signal.throwIfAborted();
       const batch = await Promise.all(rawPage.slice(i, i + 4).map(async item => {
         const uri = await speakerUri(item, c, signal);
-        if (!uri || !item.name || (!search && item.media_type !== 'playlist')) return null;
-        return { uri, type: item.media_type as Item['type'], title: item.name as string,
+        const maId = normalizeMusicId(item.uri, c.provider);
+        const ma = maRooms && maId && musicIdType(maId, c.provider) === item.media_type ? maId : null;
+        if (!uri && !ma || !item.name || (!search && item.media_type !== 'playlist')) return null;
+        return { uri, ma, type: item.media_type as Item['type'], title: item.name as string,
           artist: item.artists.map((a: { name: string }) => a.name).join(', ') };
       }));
       page.push(...batch.filter((item): item is NonNullable<typeof item> => item !== null));
@@ -175,7 +181,7 @@ export async function musicBrowse(client: HomeAssistantClient, actor: string, ur
       if (selections.size >= 1600) selections.delete(selections.keys().next().value!);
       const selection = randomUUID();
       const publicItem: Item = { selection, title: item.title, artist: item.artist, type: item.type };
-      selections.set(selection, { actor, uri: item.uri, item: publicItem, expires: Date.now() + 300_000, binding: bind(c) });
+      selections.set(selection, { actor, uri: item.uri, ma: item.ma, item: publicItem, expires: Date.now() + 300_000, binding: bind(c) });
       return publicItem;
     });
     return { ok: true as const, items: result, next_offset: next };
@@ -187,10 +193,19 @@ function queueItems(value: unknown, id: string): unknown[] {
   const response = record(record(value).service_response);
   const queue = response[id];
   // HA's entity service returns {entity_id: native_result}; Sonos result is a list.
-  const items = queue;
-  if (!Array.isArray(items)) throw unavailable('Speaker queue could not be verified.');
-  return items;
+  if (Array.isArray(queue)) return queue;
+  // A Music Assistant room answers music_assistant.get_queue: one queue with its
+  // current and next items. Both items, and the queue's size and position, identify it.
+  const q = record(queue);
+  if (!Number.isInteger(q.items) || !Number.isInteger(q.current_index ?? 0)) throw unavailable('Speaker queue could not be verified.');
+  const entry = (item: unknown) => {
+    const i = record(item);
+    return i.queue_item_id === undefined ? null : { queue_item_id: String(i.queue_item_id).slice(0, 200), media_content_id: typeof record(i.media_item).uri === 'string' ? record(i.media_item).uri.slice(0, 250) : null };
+  };
+  return [{ items: q.items, current_index: q.current_index ?? 0 }, entry(q.current_item), entry(q.next_item)];
 }
+/** The Music Assistant item playing in a room's queue, from `queueItems`. */
+const maCurrent = (items: unknown[] | undefined) => record(items?.[1]);
 const content = (s: HAState | undefined) => s?.attributes.media_content_id ?? null;
 export const sonosTvAudio = (s: HAState | undefined): boolean => typeof s?.attributes.source === 'string' && /^(tv|line.in)$/i.test(s.attributes.source);
 const sameSet = (a: string[], b: string[]) => [...a].sort().join('|') === [...b].sort().join('|');
@@ -218,6 +233,17 @@ export async function musicCommand(client: HomeAssistantClient, actor: string, d
   busy = true;
   const affected = new Set<string>();
   try {
+    // Which mapped speakers are Music Assistant rooms (registry read, cached for a minute).
+    // A failed read leaves every speaker on the Sonos path, as before.
+    await client.musicPlayers().catch(() => undefined);
+    const isMa = (id: string) => client.isMusicAssistantRoom(id);
+    // A Music Assistant player that is not grouped may report no group members: it is a group of one.
+    const group = (id: string, state: HAState | undefined): string[] | null => {
+      const members = sonosMembers(state);
+      if (members || !isMa(id) || !state) return members;
+      const value = state.attributes.group_members;
+      return value === undefined || value === null || Array.isArray(value) && value.length === 0 ? [id] : null;
+    };
     const ids = status.speakers;
     const live = await client.observeEntities(ids, signal);
     if (!live || topology(client, ids) !== body.topology) throw conflict('Speaker state changed. Refresh before trying again.');
@@ -229,8 +255,10 @@ export async function musicCommand(client: HomeAssistantClient, actor: string, d
     if (!available(before.get(targetId))) throw unavailable('That speaker is unavailable.');
     if (sonosTvAudio(before.get(targetId)) && body.include_tv !== true) throw conflict('That speaker is playing TV audio. Choose explicitly whether to replace it.');
     if (!targets.includes(targetId)) targets = [targetId, ...targets];
+    const maTarget = isMa(targetId);
+    if (selection && !(maTarget ? selection.ma : selection.uri)) throw conflict('That music cannot play on this speaker. Choose something else.');
     for (const id of targets) {
-      const members = sonosMembers(before.get(id));
+      const members = group(id, before.get(id));
       if (!members || members.some(member => !ids.includes(member) || !available(before.get(member)))) throw conflict('This group includes an unmapped or unavailable speaker. Separate it in the house first.');
     }
     const protectedIds = ids.filter(id => !targets.includes(id) && available(before.get(id)));
@@ -239,7 +267,7 @@ export async function musicCommand(client: HomeAssistantClient, actor: string, d
     // Queue reads are asynchronous. Refuse a destination that became busy or
     // regrouped while those reads were in flight, before issuing any command.
     if (!await client.observeEntities(ids, signal) || topology(client, ids) !== body.topology) throw conflict('Speaker state changed. Refresh before trying again.');
-    const commandTargets = [...new Set(targets.flatMap(id => sonosMembers(before.get(id)) ?? [id]))];
+    const commandTargets = [...new Set(targets.flatMap(id => group(id, before.get(id)) ?? [id]))];
     authorize?.(commandTargets);
     const refusal = client.reserveCommands(limiterActor, commandTargets);
     if (refusal) return refusal;
@@ -268,30 +296,43 @@ export async function musicCommand(client: HomeAssistantClient, actor: string, d
     // queue is re-read before any playback command may follow it. Physical proof
     // of that behavior is required before enabling this path at home.
     for (const id of targets) {
-      const group = sonosMembers(client.getState(id));
-      if (!group) throw new Error('Speaker group unavailable');
-      if (group.length > 1 && (!all || !sameSet(group, targets))) {
+      const members = group(id, client.getState(id));
+      if (!members) throw new Error('Speaker group unavailable');
+      if (members.length > 1 && (!all || !sameSet(members, targets))) {
         await send(id, 'unjoin'); await readback();
-        if (!sameSet(sonosMembers(client.getState(id)) ?? [], [id])) throw new Error('Speaker did not separate');
+        if (!sameSet(group(id, client.getState(id)) ?? [], [id])) throw new Error('Speaker did not separate');
       }
     }
-    if (all && targets.length > 1 && !sameSet(sonosMembers(client.getState(targetId)) ?? [], targets)) {
+    if (all && targets.length > 1 && !sameSet(group(targetId, client.getState(targetId)) ?? [], targets)) {
       await send(targetId, 'join', { group_members: targets.filter(id => id !== targetId) });
       targets.forEach(id => affected.add(id)); await readback();
-      if (targets.some(id => !sameSet(sonosMembers(client.getState(id)) ?? [], targets))) throw new Error('Speaker group was only partly formed');
+      if (targets.some(id => !sameSet(group(id, client.getState(id)) ?? [], targets))) throw new Error('Speaker group was only partly formed');
     }
-    if (selection) await send(targetId, 'play_media', { media_content_id: selection.uri, media_content_type: 'music', enqueue: 'replace' });
+    if (selection && maTarget) {
+      // A Music Assistant room plays the library item itself, through Music Assistant.
+      signal.throwIfAborted(); authorize?.(commandTargets); affected.add(targetId);
+      await client.musicService(targetId, 'music_assistant', 'play_media', { media_id: selection.ma, media_type: selection.item.type, enqueue: 'replace' }, signal);
+    } else if (selection) await send(targetId, 'play_media', { media_content_id: selection.uri, media_content_type: 'music', enqueue: 'replace' });
     else await send(targetId, body.action === 'play' ? 'media_play' : 'media_pause');
     targets.forEach(id => affected.add(id));
     await readback();
     const afterQueue = queueItems(await client.sonosQueue(targetId, signal), targetId);
     const current = client.getState(targetId);
     const sameQueue = JSON.stringify(afterQueue) === JSON.stringify(beforeQueues.get(targetId));
-    const service = sonosService(c);
-    const expected = selection && service ? service.selectedTrack(selection.uri) : null;
-    const position = current?.attributes.queue_position;
-    const queueTrack = typeof position === 'number' && position > 0 ? playingTrack(record(afterQueue[position - 1]).media_content_id, service) : null;
-    const confirmed = selection ? !!expected && current?.state === 'playing' && playingTrack(content(current), service) === expected && queueTrack === expected
+    let playedSelection: boolean;
+    if (maTarget) {
+      // MA confirms a new current queue item; a song must also be the one asked for.
+      const now = maCurrent(afterQueue); const was = maCurrent(beforeQueues.get(targetId));
+      playedSelection = !!selection && current?.state === 'playing' && typeof now.queue_item_id === 'string' && now.queue_item_id !== was.queue_item_id
+        && (selection.item.type !== 'track' || now.media_content_id === selection.ma || current.attributes.media_title === selection.item.title);
+    } else {
+      const service = sonosService(c);
+      const expected = selection?.uri && service ? service.selectedTrack(selection.uri) : null;
+      const position = current?.attributes.queue_position;
+      const queueTrack = typeof position === 'number' && position > 0 ? playingTrack(record(afterQueue[position - 1]).media_content_id, service) : null;
+      playedSelection = !!expected && current?.state === 'playing' && playingTrack(content(current), service) === expected && queueTrack === expected;
+    }
+    const confirmed = selection ? playedSelection
       : current?.state === (body.action === 'pause' ? 'paused' : 'playing') && sameQueue && content(current) === content(before.get(targetId));
     const excludedTv = all ? ids.filter(id => !targets.includes(id) && sonosTvAudio(before.get(id))) : [];
     const partial = all && unavailableIds.length > 0;

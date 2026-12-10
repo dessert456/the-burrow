@@ -376,6 +376,10 @@ export class HomeAssistantClient {
   knownMusicPlayer(id: string): string | null {
     return this.musicPairing?.pairs.get(id) ?? null;
   }
+  /** A configured room that is itself a Music Assistant player (not a Sonos speaker), per the last registry read. */
+  isMusicAssistantRoom(id: string): boolean {
+    return this.knownMusicPlayer(id) === id;
+  }
 
   getSync(): HASync {
     const push = !this.stopped && this.pushReady && this.activeSubscriptionId !== undefined;
@@ -581,6 +585,8 @@ export class HomeAssistantClient {
       }
       const pairs = new Map<string, string>();
       for (const id of MUSIC_SONOS_SPEAKERS) {
+        // A configured Music Assistant player is its own room: every service goes to it.
+        if (entities.some(e => e.entity_id === id && e.platform === 'music_assistant')) { pairs.set(id, id); continue; }
         const room = entities.find(e => e.entity_id === id && e.platform === 'sonos');
         const rings = identifiers.get(room?.device_id) ?? [];
         const candidates = entities.filter(e => e.platform === 'music_assistant' && /^media_player\.[a-z0-9_]+$/.test(e.entity_id) && (identifiers.get(e.device_id) ?? []).some(r => rings.includes(r)));
@@ -631,8 +637,10 @@ export class HomeAssistantClient {
     return JSON.parse(new TextDecoder().decode(await boundedHABytes(response, 1_048_576)));
   }
 
+  /** A speaker's queue: `sonos.get_queue` for Sonos, `music_assistant.get_queue` for a Music Assistant room. */
   async sonosQueue(entityId: string, signal?: AbortSignal): Promise<unknown> {
     if (!HA_SONOS_SPEAKERS.includes(entityId)) throw new Error('Invalid Sonos queue');
+    if (this.isMusicAssistantRoom(entityId)) return this.musicService(entityId, 'music_assistant', 'get_queue', {}, signal);
     const response = await this.request('/api/services/sonos/get_queue?return_response', {
       method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ entity_id: entityId }), signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(5_000)]) : AbortSignal.timeout(5_000),
     });

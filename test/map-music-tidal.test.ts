@@ -5,7 +5,7 @@ const TIDAL = 'tidal--VyWXrLc6';
 afterEach(() => configureMapMusic(null));
 
 function catalogue(tracks: unknown[], playlists: unknown[] = []) {
-  return { musicCatalogue: async () => ({ service_response: { tracks, playlists } }) } as any;
+  return { musicCatalogue: async () => ({ service_response: { tracks, playlists } }), isMusicAssistantRoom: () => false } as any;
 }
 
 test('Map search plays TIDAL items directly and resolves library items through their TIDAL mapping', async () => {
